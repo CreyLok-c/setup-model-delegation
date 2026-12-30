@@ -394,6 +394,25 @@ class ConfigureCliTests(unittest.TestCase):
         self.assert_role_fields(host, roles)
         self.assertEqual(unrelated.read_bytes(), b"# custom role\n")
 
+    def test_upgrade_only_replaces_managed_rules(self):
+        home = self.sandbox / "upgrade"
+        roles, rules, _ = expected_layout("zcode", host_home=home)
+        self.run_ok("zcode", payload(), host_home=home, apply=True)
+        original_roles = {path: path.read_bytes() for path in roles.values()}
+        prefix = b"\xef\xbb\xbf# Local rules\r\n\r\n"
+        suffix = b"\r\n## Other instructions\r\nKeep this.\r\n"
+        previous = expected_block("rules", "## 多模型协作\n\n- 旧版规则").replace(b"\n", b"\r\n")
+        rules.write_bytes(prefix + previous + suffix)
+
+        preview = self.run_ok("zcode", payload(), host_home=home, extra=("--diff",))
+        self.assertIn("- 旧版规则", preview.stdout)
+        self.assertEqual(rules.read_bytes(), prefix + previous + suffix)
+        self.run_ok("zcode", payload(), host_home=home, apply=True)
+        self.assertEqual(rules.read_bytes(), prefix + expected_rules().replace(b"\n", b"\r\n") + suffix)
+        self.assertEqual({path: path.read_bytes() for path in roles.values()}, original_roles)
+        repeat = self.run_ok("zcode", payload(), host_home=home, apply=True)
+        self.assertIn("配置一致，无需写入。", repeat.stdout)
+
     def test_existing_lock_blocks_apply_without_writes(self):
         host = "zcode"
         base = self.sandbox / "lock"
