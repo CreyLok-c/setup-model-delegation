@@ -1,0 +1,27 @@
+{
+  "current": "provider/planning-model",
+  "models": [
+    {
+      "id": "provider/planning-model",
+      "levels": ["high"]
+    },
+    {
+      "id": "provider/coding-model",
+      "levels": ["low", "high"]
+    }
+  ],
+  "roles": {
+    "architect": {
+      "model": "provider/planning-model",
+      "effort": "high"
+    },
+    "scout": {
+      "model": "provider/coding-model",
+      "effort": "low"
+    },
+    "builder": {
+      "model": "provider/coding-model",
+      "effort": "high"
+    }
+  }
+}
