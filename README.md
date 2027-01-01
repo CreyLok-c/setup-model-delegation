@@ -1,10 +1,12 @@
 # setup-model-delegation
 
-`setup-model-delegation` 是一个编码助手技能（Agent Skill）：它读取当前客户端实际可用的模型，为复杂架构、代码探索和实现三个子代理角色绑定模型，并把派发与验收规则写入宿主会加载的指令文件。**主会话始终保留用户当前选择的模型**；工具不会修改主会话，`current` 只用于核对和显示。主会话负责定目标、判断影响范围、确定验收条件和最终裁决，在现有权限内默认直接推进，并按收益决定是否委派。
+`setup-model-delegation` 是一个编码助手技能（Agent Skill）：它读取当前客户端实际可用的模型，为架构设计、只读调查和实现角色绑定模型，Codex 还会生成独立的测试角色，并把派发与验收规则写入宿主会加载的指令文件。**主会话始终保留用户当前选择的模型**；工具不会修改主会话，`current` 只用于核对和显示。主会话负责定目标、判断影响范围、确定验收条件和最终裁决。
 
 技能入口见 [SKILL.md](SKILL.md)，配置工具见 [scripts/configure.py](scripts/configure.py)。
 
 ## 模型分工
+
+**Codex 有独立的分工规则。** 主会话负责决策和验收，默认把调查交给 Scout，代码改动交给 Builder。测试用例、验证和复测全部交给独立的 `delegation-tester`。简单问答和位置已知的小改动可直接处理。下表中关于自测和按收益派单的说明适用于其他宿主。详见 [Codex 配置和验收](references/codex.md)。
 
 | 角色 | 模型选择 | 职责与边界 |
 | --- | --- | --- |
@@ -13,7 +15,7 @@
 | `delegation-scout` | 低成本、支持读取和搜索的模型 | 适合独立的代码调查：定位文件、行号、调用关系和影响范围，只读，并列出仍待确认的事实 |
 | `delegation-builder` | 低成本、能读写和自测的模型，可与 scout 共用 | 适合可独立交付的实现、补测试、自测和针对性返工，报告改动文件、命令、结果与卡点 |
 
-主会话不按固定流程先派 scout 或 builder，而是在现有权限内默认直接推进，按收益决定是否委派：能独立交付且节省的时间、上下文、模型成本或带来的质量提升明显超过交接、等待与复核开销时主动委派，收益明确可直接派，收益未明则直接推进，随新信息重评，也可只委派部分工作。用户明确指定的做法优先遵循；动作类型、复杂度、文件数量或一次失败等都不单独构成触发条件，不设白名单或硬阈值。
+其他宿主的主会话不按固定流程先派 scout 或 builder，而是在现有权限内默认直接推进，按收益决定是否委派：能独立交付且节省的时间、上下文、模型成本或带来的质量提升明显超过交接、等待与复核开销时主动委派，收益明确可直接派，收益未明则直接推进，随新信息重评，也可只委派部分工作。用户明确指定的做法优先遵循；动作类型、复杂度、文件数量或一次失败等都不单独构成触发条件，不设白名单或硬阈值。
 
 ### 派出后，主会话还做什么
 
@@ -125,6 +127,18 @@ Get-Content -Raw -Encoding UTF8 examples/models.json | python -I -B -X utf8 scri
 - `--host-home <绝对路径>`：用户级配置改用自定义宿主配置根目录（直接指向 `.zcode`、`.claude`、`.codex` 或 `opencode` 这一层，不是其父目录）。默认按 `CLAUDE_CONFIG_DIR`、`CODEX_HOME`、`XDG_CONFIG_HOME/opencode` 或 `~` 推导。
 - `--claude-native-agents` 仅用于 Claude Code；`--rules <绝对路径>` 仅用于 OpenCode，须是当前作用域内的 `.md` 文件且位于角色目录之外。
 
+### Codex 补充
+
+[Codex 示例](examples/codex.json) 单独指定了 `roles.tester`。使用原三角色输入时，默认复用 Builder 的模型和档位生成独立 Tester。模型和档位都是占位值，应用前应按当前客户端的可用清单替换。只有 Codex 接受这个额外角色。
+
+在 PowerShell 中可以先查看生成的规则和角色差异。
+
+```powershell
+Get-Content -Raw -Encoding UTF8 examples/codex.json | python -I -B -X utf8 scripts/configure.py --host codex --diff
+```
+
+主会话在派单前把任务名、范围和交付标准写进简短的进度说明。子代理在正文不可读时只使用能明确匹配的交接，直接用最终答复报告证据、限制和异常。主会话要说明失败的标准检查及替代检查的实际覆盖范围。规则分别见 [协作](assets/codex-rules.md)、[测试](assets/codex-testing.md) 和 [交接](assets/codex-handoff.md)。
+
 ### OpenCode 补充
 
 OpenCode 的角色 `model` 使用 `provider/model`（[references/opencode.md](references/opencode.md)）。**OpenCode 的 `effort` 不写出**，`effort` 只会生成到 ZCode 的 `thoughtLevel` 和 Codex 的 `model_reasoning_effort`，Claude Code 与 OpenCode 均不生成；真实 OpenCode 配置可省略 `effort`。需要固定 OpenCode 变体时，在模型行提供经当前版本确认完整引用的 `binding`，例如：
@@ -137,7 +151,7 @@ OpenCode 的角色 `model` 使用 `provider/model`（[references/opencode.md](re
 
 ## 写入边界、备份与冲突
 
-- 工具只维护自己生成的 `delegation-*` 角色文件、规则文件的 `rules` 托管区，以及 Claude Code `CLAUDE.md` 的 `import` 托管区。每次 `--apply` 都会重新计算变更，在锁内复核文件内容，然后用临时文件替换目标文件。配置已一致时跳过写入。
+- 工具只维护自己生成的 `delegation-*` 角色文件、规则文件的 `rules` 托管区、Codex 的 `codex-testing` 托管区，以及 Claude Code `CLAUDE.md` 的 `import` 托管区。每次 `--apply` 都会重新计算变更，在锁内复核文件内容，然后用临时文件替换目标文件。配置已一致时跳过写入。
 - **备份清单**：每次 `--apply` 产生实际变更时，先在系统临时目录创建 `setup-model-delegation-*` 目录，内含 `manifest.json` 和 `1.bak` 等原文件副本（原本不存在的文件在清单中 `backup` 为 `null`），输出会打印备份目录路径。写入失败时会尝试撤回本次已写入的文件，无法撤回的路径会列出，恢复以该备份目录和清单为准。
 - **现有自建角色冲突**：ZCode、Claude Code、Codex 会扫描角色目录（含子目录）中的同名角色，并核对目标文件是否带有 `# 由 setup-model-delegation 生成` 标记；发现同名自建角色或归属未确认的文件时报错，不会覆盖。Codex 还会检查同作用域 `config.toml` 中的显式 `[agents.<name>]`。请先重命名、移走或人工处理冲突。规则文件中的托管区标记只有一端、重复、顺序错误或代码围栏未闭合时也会报错。OpenCode 只核对直接目标文件的归属，合并角色的检查见上节。
 - **同一模型需显式认可**：让同一个模型承担全部角色前，先取得用户明确同意。若 `models` 只有一个模型，用户接受后必须在输入中加 `"allow_same_model": true`，否则工具报错；若清单有多个模型但角色实际都选了同一个，脚本不会自动检查，仍应先征得用户认可。

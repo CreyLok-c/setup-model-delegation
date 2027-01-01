@@ -61,8 +61,13 @@ def expected_block(tag, body):
     ).encode("utf-8")
 
 
-def expected_rules():
-    return expected_block("rules", RULES_ASSET.read_text(encoding="utf-8"))
+def expected_rules(host):
+    if host == "codex":
+        rules = (ROOT / "assets" / "codex-rules.md").read_text(encoding="utf-8")
+        testing = (ROOT / "assets" / "codex-testing.md").read_text(encoding="utf-8")
+        return expected_block("rules", rules) + b"\n" + expected_block("codex-testing", testing)
+    body = RULES_ASSET.read_text(encoding="utf-8")
+    return expected_block("rules", body)
 
 
 def expected_import(relative="@AGENTS.md"):
@@ -275,7 +280,7 @@ class ConfigureCliTests(unittest.TestCase):
                     self.assertIn("已生成配置。", applied.stdout)
                     self.assertIn("原文件备份与恢复清单位于 ", applied.stdout)
                     self.assert_role_fields(host, roles)
-                    self.assertEqual(rules.read_bytes(), expected_rules())
+                    self.assertEqual(rules.read_bytes(), expected_rules(host))
                     if claude is not None:
                         self.assertEqual(claude.read_bytes(), expected_import())
                     else:
@@ -390,7 +395,7 @@ class ConfigureCliTests(unittest.TestCase):
 
         updated_rules = rules.read_bytes()
         self.assertTrue(updated_rules.startswith(original_rules))
-        self.assertIn(expected_rules(), updated_rules)
+        self.assertIn(expected_rules(host), updated_rules)
         self.assert_role_fields(host, roles)
         self.assertEqual(unrelated.read_bytes(), b"# custom role\n")
 
@@ -408,7 +413,7 @@ class ConfigureCliTests(unittest.TestCase):
         self.assertIn("- 旧版规则", preview.stdout)
         self.assertEqual(rules.read_bytes(), prefix + previous + suffix)
         self.run_ok("zcode", payload(), host_home=home, apply=True)
-        self.assertEqual(rules.read_bytes(), prefix + expected_rules().replace(b"\n", b"\r\n") + suffix)
+        self.assertEqual(rules.read_bytes(), prefix + expected_rules("zcode").replace(b"\n", b"\r\n") + suffix)
         self.assertEqual({path: path.read_bytes() for path in roles.values()}, original_roles)
         repeat = self.run_ok("zcode", payload(), host_home=home, apply=True)
         self.assertIn("配置一致，无需写入。", repeat.stdout)
@@ -520,7 +525,7 @@ class ConfigureCliTests(unittest.TestCase):
         )
         self.assertIn("已生成配置。", applied.stdout)
         self.assert_role_fields(host, roles)
-        self.assertEqual(custom_rules.read_bytes(), expected_rules())
+        self.assertEqual(custom_rules.read_bytes(), expected_rules("opencode"))
         self.assertEqual(legacy.read_bytes(), legacy_bytes)
         self.assertFalse(rules.exists())
 
@@ -542,7 +547,7 @@ class ConfigureCliTests(unittest.TestCase):
         self.assert_role_fields(host, roles)
         updated = override.read_bytes()
         self.assertTrue(updated.startswith(original))
-        self.assertIn(expected_rules(), updated)
+        self.assertIn(expected_rules("codex"), updated)
         self.assertFalse(rules.exists())
 
 
