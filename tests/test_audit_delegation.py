@@ -185,8 +185,8 @@ class AuditDelegationCliTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("结果 2 次派单，可信完成 2", result.stdout)
-        self.assertEqual(result.stdout.count("角色 scout"), 1)
-        self.assertEqual(result.stdout.count("角色 builder"), 1)
+        self.assertEqual(result.stdout.count("角色 delegation-scout"), 1)
+        self.assertEqual(result.stdout.count("角色 delegation-builder"), 1)
         self.assertIn("必要并行候选", result.stdout)
         self.assertNotIn("重叠调查候选", result.stdout)
         self.assertNotIn("agent-a", result.stdout)
@@ -259,10 +259,42 @@ class AuditDelegationCliTests(unittest.TestCase):
         self.assertIn("通知 伪通知", result.stdout)
         self.assertIn("通知 缺通知", result.stdout)
         self.assertIn("直接子会话 缺证据", result.stdout)
-        self.assertIn("无事忙候选", result.stdout)
-        self.assertEqual(result.stdout.count("无事忙候选"), 1)
+        self.assertNotIn("无事忙候选", result.stdout)
         third_window = result.stdout.split("派单 3", 1)[1]
-        self.assertNotIn("通知后主会话首个动作 无可信通知", third_window)
+        self.assertIn("通知 未采用，直接子会话未校验", third_window)
+        self.assertIn("通知后主会话首个动作 无可信通知", third_window)
+        self.assertIn("主会话出现 sleep 信号，缺可信通知，未判断等待", third_window)
+
+    def test_sleep_is_flagged_only_before_a_verified_notice(self):
+        self.add_session("parent")
+        self.add_session("child", "parent")
+        self.add_part("parent", 1000, self.agent("agent-a", "child"))
+        self.add_part("parent", 1200, self.child_tool("Bash", command="sleep 1"))
+        self.add_part("parent", 1500, self.notice("agent-a"))
+        self.add_part("parent", 1700, self.child_tool("Read", file_path="ready.py"))
+        self.write_db()
+
+        result = self.run_cli("parent")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count("无事忙候选"), 1)
+        self.assertIn("通知后主会话首个动作 Read", result.stdout)
+        self.assertNotIn("正常等待候选", result.stdout)
+
+    def test_killed_is_a_terminal_notice_without_success_or_normal_wait(self):
+        self.add_session("parent")
+        self.add_session("child", "parent")
+        self.add_part("parent", 1000, self.agent("agent-a", "child"))
+        self.add_part("parent", 1500, self.notice("agent-a", status="killed"))
+        self.add_part("parent", 1700, self.child_tool("Bash", command="sleep 1"))
+        self.write_db()
+
+        result = self.run_cli("parent")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("结果 1 次派单，已取消 1", result.stdout)
+        self.assertIn("通知 已取消", result.stdout)
+        self.assertIn("通知后主会话首个动作 Bash", result.stdout)
+        for label in ("伪通知", "可信完成", "正常等待候选", "无事忙候选"):
+            self.assertNotIn(label, result.stdout)
 
     def test_same_command_candidate_is_safe_and_no_dispatch_is_explicit(self):
         self.add_session("parent")

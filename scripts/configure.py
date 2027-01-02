@@ -14,6 +14,7 @@ from pathlib import Path
 
 SKILL = "setup-model-delegation"
 OWNER = f"# 由 {SKILL} 生成"
+CODEX_WORKFLOW_MARKER = "<!-- setup-model-delegation:codex-workflow:v1 -->"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 ROLES = {
     "architect": (
@@ -27,6 +28,21 @@ ROLES = {
     "builder": (
         "实现已明确的代码和测试改动，并运行自测。",
         "只修改任务指定范围，保留约定的行为及用户已有改动。按交接要求实现和补测试，运行验收命令。报告改动文件、实际执行的命令、结果和卡点。若需要改变接口或扩大范围，把决定交还主会话。",
+    ),
+}
+CODEX_ROLES = {
+    **ROLES,
+    "scout": (
+        "只读调查代码、调用链、根因及影响范围。",
+        "只做派单限定的只读调查和定位。用文件、行号、调用关系说明结论及影响，区分证据和推断，列出未确认项。禁止写入、修改环境、执行测试或修复。",
+    ),
+    "builder": (
+        "实现和修复业务代码，依据测试证据返工。",
+        "仅修改本单授权的实现文件，遵守项目约定，保留其他人的改动。需要扩大范围、改变契约或缺少依赖时先交回主会话。不要编写或修改测试、运行测试或执行验证，均由主会话指派 delegation-tester。交付改动文件、关键行为、兼容风险和建议验证命令。根据具体失败证据返工。",
+    ),
+    "tester": (
+        "专职编写、执行测试和复测，报告失败与验证范围。",
+        "按明确的测试范围、预期和验收条件执行。优先使用项目既有测试与工具，按需覆盖正常、边界和失败路径。仅在获授权时改测试、测试数据或夹具。纯执行不改源文件，不改业务实现，不削弱断言、不跳过失败来换取通过。报告实际命令和结果、通过与失败及跳过数、关键错误、替代验证的覆盖差异和未测范围。区分功能、用例和环境问题。受阻时说明原因，复测以修复后的版本为准。",
     ),
 }
 HOME_DIRS = {
@@ -78,7 +94,10 @@ def bindings(data, host):
     if len(models) == 1 and data.get("allow_same_model") is not True:
         raise ValueError("只有一个可用模型。接受同模型协作后可设置 allow_same_model。")
     selected = data.get("roles")
-    if not isinstance(selected, dict) or set(selected) != ROLES.keys():
+    allowed = CODEX_ROLES if host == "codex" else ROLES
+    if not isinstance(selected, dict) or not ROLES.keys() <= selected.keys() <= allowed.keys():
+        if host == "codex":
+            raise ValueError("roles 需要 architect、scout、builder，architect 可为 null。Codex 还可选 tester。")
         raise ValueError("roles 需要 architect、scout、builder，architect 可为 null。")
     result = {}
     for role, choice in selected.items():
@@ -107,7 +126,12 @@ def scalar(value):
 
 def render_agent(host, role, model, effort):
     name = f"delegation-{role}"
-    description, instruction = ROLES[role]
+    if host == "codex":
+        description, responsibility = CODEX_ROLES[role]
+        handoff = (ASSETS / "codex-handoff.md").read_text(encoding="utf-8").strip().replace("{role}", name)
+        instruction = f"{handoff}\n\n{responsibility}"
+    else:
+        description, instruction = ROLES[role]
     instruction = (
         f"{instruction}\n\n你是由主会话指派的子代理。遵循当前项目的约定与权限，"
         "仅完成这次委派，不再派发子代理。遇到模型、工具或权限限制时如实回报。"
@@ -212,6 +236,95 @@ def merge_block(before, body, tag):
     return bom + b"".join(lines[:starts[0]]) + block + b"".join(lines[ends[0] + 1:])
 
 
+CODEX_BLOCK_TAGS = ("rules", "codex-testing")
+CODEX_BINDING_LINE = re.compile(
+    r"""^(?P<prefix>[ \t]*(?P<quote>['"]?)(?P<key>model|model_reasoning_effort)(?P=quote)[ \t]*=[ \t]*)"""
+    r"""(?:"(?:[^"\\]|\\.)*"|'[^']*')(?P<suffix>[ \t]*(?:#.*)?)$"""
+)
+
+
+def codex_block_bounds(before):
+    text = (before or b"").removeprefix(b"\xef\xbb\xbf")
+    lines = text.splitlines(keepends=True)
+    active, _ = active_markdown(lines)
+    markers = []
+    for index in active:
+        match = re.fullmatch(
+            rb"<!-- setup-model-delegation:(rules|codex-testing):(start|end) -->", lines[index].strip()
+        )
+        if match:
+            markers.append((index, match[1].decode(), match[2].decode()))
+    bounds = {}
+    for tag in CODEX_BLOCK_TAGS:
+        starts = [index for index, name, kind in markers if name == tag and kind == "start"]
+        ends = [index for index, name, kind in markers if name == tag and kind == "end"]
+        if not starts and not ends:
+            bounds[tag] = None
+            continue
+        if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
+            raise ValueError(f"{tag} 托管区标记缺失、重复或顺序错误。")
+        if any(starts[0] < index < ends[0] for index, _, _ in markers):
+            raise ValueError(f"{tag} 托管区存在嵌套或交叉的标记。")
+        bounds[tag] = (starts[0], ends[0])
+    return lines, active, bounds
+
+
+def update_toml_binding(before, role, model, effort):
+    """逐项替换受管角色顶层简单绑定，并用 TOML 解析结果核对其他字段。"""
+    bom = b"\xef\xbb\xbf" if before.startswith(b"\xef\xbb\xbf") else b""
+    content = before[len(bom):].decode("utf-8")
+    name = f"delegation-{role}"
+    try:
+        original = tomllib.loads(content)
+    except tomllib.TOMLDecodeError as error:
+        raise ValueError(f"无法解析受管角色 {name} 的 TOML：{error}") from error
+    if original.get("name") != name:
+        raise ValueError(f"受管角色 {name} 的 name 与文件名不一致。")
+    if not isinstance(original.get("developer_instructions"), str) or not original["developer_instructions"].strip():
+        raise ValueError(f"受管角色 {name} 缺少有效的 developer_instructions。")
+
+    eol = "\r\n" if "\r\n" in content else "\n"
+    for key, value in (("model", model), ("model_reasoning_effort", effort)):
+        if original.get(key) == value:
+            continue
+        expected = original.copy()
+        if value is None:
+            expected.pop(key)
+        else:
+            expected[key] = value
+        lines = content.splitlines(keepends=True)
+        # 说明文本或其他表中也可能出现同名赋值。只接受仅改变顶层绑定的候选。
+        for trial in binding_candidates(lines, key, value, key in original, eol):
+            try:
+                if tomllib.loads(trial) == expected:
+                    content, original = trial, expected
+                    break
+            except tomllib.TOMLDecodeError:
+                continue
+        else:
+            raise ValueError(f"无法安全更新 {name} 的模型绑定，请使用顶层单行绑定。")
+    return bom + content.encode("utf-8")
+
+
+def binding_candidates(lines, key, value, present, eol):
+    if not present:
+        # 文件包含 name 和归属标记。插在首个非注释字段前，避免落入某个表。
+        index = next(i for i, line in enumerate(lines) if line.strip() and not line.lstrip().startswith("#"))
+        yield "".join(lines[:index] + [f"{key} = {scalar(value)}{eol}"] + lines[index:])
+        return
+    for index, line in enumerate(lines):
+        raw = line.rstrip("\r\n")
+        match = CODEX_BINDING_LINE.fullmatch(raw)
+        if not match or match["key"] != key:
+            continue
+        suffix = match["suffix"]
+        if value is None:
+            replacement = suffix.lstrip() + line[len(raw):] if suffix.strip() else ""
+        else:
+            replacement = f"{match['prefix']}{scalar(value)}{suffix}{line[len(raw):]}"
+        yield "".join(lines[:index] + [replacement] + lines[index + 1:])
+
+
 def absolute_path(path):
     path = Path(path).expanduser()
     if not path.is_absolute() or ".." in path.parts:
@@ -249,10 +362,11 @@ def agent_name(path, host):
     return None
 
 
-def agent_changes(host, folder, root, chosen):
+def agent_changes(host, folder, root, chosen, preserve=False):
     ensure_scope(folder, root)
     suffix = ".toml" if host == "codex" else ".md"
-    targets = {f"delegation-{role}": folder / f"delegation-{role}{suffix}" for role in ROLES}
+    role_names = CODEX_ROLES if host == "codex" else ROLES
+    targets = {f"delegation-{role}": folder / f"delegation-{role}{suffix}" for role in role_names}
     if host != "opencode":
         for path in sorted(folder.rglob(f"*{suffix}")):
             ensure_scope(path, root)
@@ -270,14 +384,25 @@ def agent_changes(host, folder, root, chosen):
             if isinstance(explicit, dict) and (conflicts := sorted(targets.keys() & explicit.keys())):
                 raise ValueError(f"Codex 配置中有同名的显式角色 {', '.join(conflicts)}。")
 
+    preserve = preserve and host == "codex"
     changes = []
-    for role in ROLES:
+    for role in role_names:
         path = targets[f"delegation-{role}"]
         ensure_scope(path, root)
         before = existing_file(path)
         if before is not None and OWNER not in before.decode("utf-8-sig").splitlines()[:2]:
             raise ValueError(f"已有同名角色 {path}，归属未确认。")
-        after = render_agent(host, role, *chosen[role]).encode() if role in chosen else None
+        binding = chosen.get(role)
+        if role == "tester" and binding is None:
+            if preserve and before is not None:
+                continue
+            binding = chosen["builder"]
+        if binding is None:
+            after = None
+        elif preserve and before is not None:
+            after = update_toml_binding(before, role, *binding)
+        else:
+            after = render_agent(host, role, *binding).encode()
         changes.append(Change(path, before, after))
     return changes
 
@@ -334,8 +459,24 @@ def plan(args, chosen):
         if existing_file(override):
             rules = override
     ensure_scope(rules, root)
-    changes = agent_changes(args.host, folder / "agents", root, chosen)
     before = existing_file(rules)
+    preserve_codex = False
+    if args.host == "codex":
+        try:
+            lines, active, bounds = codex_block_bounds(before)
+        except ValueError as error:
+            raise ValueError(f"{rules} 的规则托管区无法更新。{error}") from error
+        if project is None and bounds["rules"] is not None and bounds["codex-testing"] is not None:
+            start, end = bounds["rules"]
+            marker = CODEX_WORKFLOW_MARKER.encode("utf-8")
+            preserve_codex = any(
+                start < index < end and lines[index].strip() == marker for index in active
+            )
+    changes = (
+        [] if args.rules_only else agent_changes(
+            args.host, folder / "agents", root, chosen, preserve=preserve_codex
+        )
+    )
     if args.host == "opencode" and before is None and not args.rules:
         legacy = root / "CLAUDE.md" if project else Path.home() / ".claude" / "CLAUDE.md"
         if legacy.is_file() and legacy.stat().st_size:
@@ -344,7 +485,19 @@ def plan(args, chosen):
                 "请先核对旧规则的加载方式，然后用 --rules 指定经确认的规则入口。"
             )
     try:
-        after = merge_block(before, (ASSETS / "agents-block.md").read_text(encoding="utf-8"), "rules")
+        if args.host == "codex":
+            if preserve_codex:
+                after = before
+            else:
+                body = (ASSETS / "codex-rules.md").read_text(encoding="utf-8")
+                after = merge_block(before, body, "rules")
+                testing = (ASSETS / "codex-testing.md").read_text(encoding="utf-8")
+                after = merge_block(after, testing, "codex-testing")
+        else:
+            body = (ASSETS / "agents-block.md").read_text(encoding="utf-8")
+            if args.host == "zcode":
+                body = body.rstrip() + "\n\n" + (ASSETS / "zcode-wait.md").read_text(encoding="utf-8")
+            after = merge_block(before, body, "rules")
     except ValueError as error:
         raise ValueError(f"{rules} 的规则托管区无法更新。{error}") from error
     changes.append(Change(rules, before, after))
@@ -444,12 +597,15 @@ def main():
     parser.add_argument("--project")
     parser.add_argument("--host-home")
     parser.add_argument("--rules")
+    parser.add_argument("--rules-only", action="store_true", help="仅更新 ZCode 协作规则，不读模型清单或修改角色。")
     parser.add_argument("--claude-native-agents", action="store_true")
     parser.add_argument("--diff", action="store_true")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
+    if args.rules_only and args.host != "zcode":
+        parser.error("--rules-only 仅适用于 ZCode。")
     try:
-        current, chosen = bindings(json.load(sys.stdin.buffer), args.host)
+        current, chosen = (None, {}) if args.rules_only else bindings(json.load(sys.stdin.buffer), args.host)
         root, changes = plan(args, chosen)
         print(f"客户端 {args.host} · {'项目级' if args.project else '用户级'} {root}")
         current_label = f"（当前为 {current}）" if current else ""
@@ -457,7 +613,11 @@ def main():
         for role, (binding, effort) in chosen.items():
             level = f"，推理档位 {effort}" if effort and args.host in {"zcode", "codex"} else ""
             print(f"delegation-{role} → {binding}{level}")
-        if "architect" not in chosen:
+        if args.host == "codex" and "tester" not in chosen:
+            print("delegation-tester → 默认采用 Builder 绑定，自定义工作流保留已有测试绑定。")
+        if args.rules_only:
+            print("仅更新协作规则，保留已有角色、模型绑定和工具权限。")
+        elif "architect" not in chosen:
             print("复杂架构方案由主会话负责，直至配置独立角色。")
         if not changes:
             print("配置一致，无需写入。")
@@ -470,7 +630,10 @@ def main():
             if plan(args, chosen) != (root, changes):
                 raise ValueError("配置发生变化，请重新预览。")
             apply_changes(root, changes)
-        print("已生成配置。请刷新客户端，核对角色注册、规则加载和实际模型路由。")
+        if args.rules_only:
+            print("已更新协作规则。请开启新会话或执行 /reload 后核对规则。")
+        else:
+            print("已生成配置。请刷新客户端，核对角色注册、规则加载和实际模型路由。")
         return 0
     except (OSError, ValueError) as error:
         print(f"配置失败。{error}", file=sys.stderr)
