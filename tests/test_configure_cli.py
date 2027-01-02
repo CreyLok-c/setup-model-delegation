@@ -67,6 +67,9 @@ def expected_rules(host):
         testing = (ROOT / "assets" / "codex-testing.md").read_text(encoding="utf-8")
         return expected_block("rules", rules) + b"\n" + expected_block("codex-testing", testing)
     body = RULES_ASSET.read_text(encoding="utf-8")
+    if host == "zcode":
+        wait = (ROOT / "assets" / "zcode-wait.md").read_text(encoding="utf-8")
+        body = f"{body.strip()}\n\n{wait.strip()}"
     return expected_block("rules", body)
 
 
@@ -417,6 +420,31 @@ class ConfigureCliTests(unittest.TestCase):
         self.assertEqual({path: path.read_bytes() for path in roles.values()}, original_roles)
         repeat = self.run_ok("zcode", payload(), host_home=home, apply=True)
         self.assertIn("配置一致，无需写入。", repeat.stdout)
+
+    def test_zcode_rules_only_installs_wait_instructions_and_preserves_ui_roles(self):
+        home = self.sandbox / "ui-roles"
+        roles, rules, _ = expected_layout("zcode", host_home=home)
+        roles["scout"].parent.mkdir(parents=True)
+        custom = b"---\nname: delegation-scout\nmodel: custom/model\n---\n"
+        roles["scout"].write_bytes(custom)
+        rules.write_bytes(b"# Local\n\n" + expected_block("rules", RULES_ASSET.read_text(encoding="utf-8")))
+        before = snapshot(home)
+        options = ("--rules-only", "--diff")
+        preview = self.run_ok("zcode", None, host_home=home, extra=options)
+        self.assertEqual(snapshot(home), before)
+        self.assertIn("自动唤醒主会话", preview.stdout)
+        self.run_ok("zcode", None, host_home=home, extra=options, apply=True)
+        self.assertEqual(rules.read_bytes(), b"# Local\n\n" + expected_rules("zcode"))
+        text = rules.read_text(encoding="utf-8")
+        for term in ("正常结束本轮", "WaitSessions", "git status", "git diff", "TaskStop"):
+            self.assertIn(term, text)
+        self.assertEqual(roles["scout"].read_bytes(), custom)
+        self.assertFalse(roles["builder"].exists())
+        self.assertFalse(roles["architect"].exists())
+        after = snapshot(home)
+        repeat = self.run_ok("zcode", None, host_home=home, extra=options, apply=True)
+        self.assertIn("配置一致，无需写入。", repeat.stdout)
+        self.assertEqual(snapshot(home), after)
 
     def test_existing_lock_blocks_apply_without_writes(self):
         host = "zcode"

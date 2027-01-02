@@ -30,8 +30,9 @@ NOTIFICATION_STATES = {
     "completed": "已完成",
     "failed": "失败",
     "error": "失败",
-    "cancelled": "失败",
-    "canceled": "失败",
+    "cancelled": "已取消",
+    "canceled": "已取消",
+    "killed": "已取消",
 }
 CODE_SUFFIXES = frozenset(
     {
@@ -518,6 +519,7 @@ def add_window_signals(window: DispatchWindow) -> None:
             )
     if (
         window.notice is not None
+        and window.notice.status == "已完成"
         and window.child_valid
         and not window.parent_tools
         and not window.signals
@@ -654,6 +656,9 @@ def overall_label(windows: list[DispatchWindow]) -> str:
         parts.append(f"伪通知 {pseudo}")
     if completed:
         parts.append(f"可信完成 {completed}")
+    cancelled = sum(window.notice is not None and window.notice.status == "已取消" for window in windows)
+    if cancelled:
+        parts.append(f"已取消 {cancelled}")
     return "，".join(parts)
 
 

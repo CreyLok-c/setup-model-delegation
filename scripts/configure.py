@@ -472,7 +472,11 @@ def plan(args, chosen):
             preserve_codex = any(
                 start < index < end and lines[index].strip() == marker for index in active
             )
-    changes = agent_changes(args.host, folder / "agents", root, chosen, preserve=preserve_codex)
+    changes = (
+        [] if args.rules_only else agent_changes(
+            args.host, folder / "agents", root, chosen, preserve=preserve_codex
+        )
+    )
     if args.host == "opencode" and before is None and not args.rules:
         legacy = root / "CLAUDE.md" if project else Path.home() / ".claude" / "CLAUDE.md"
         if legacy.is_file() and legacy.stat().st_size:
@@ -491,6 +495,8 @@ def plan(args, chosen):
                 after = merge_block(after, testing, "codex-testing")
         else:
             body = (ASSETS / "agents-block.md").read_text(encoding="utf-8")
+            if args.host == "zcode":
+                body = body.rstrip() + "\n\n" + (ASSETS / "zcode-wait.md").read_text(encoding="utf-8")
             after = merge_block(before, body, "rules")
     except ValueError as error:
         raise ValueError(f"{rules} 的规则托管区无法更新。{error}") from error
@@ -591,12 +597,15 @@ def main():
     parser.add_argument("--project")
     parser.add_argument("--host-home")
     parser.add_argument("--rules")
+    parser.add_argument("--rules-only", action="store_true", help="仅更新 ZCode 协作规则，不读模型清单或修改角色。")
     parser.add_argument("--claude-native-agents", action="store_true")
     parser.add_argument("--diff", action="store_true")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
+    if args.rules_only and args.host != "zcode":
+        parser.error("--rules-only 仅适用于 ZCode。")
     try:
-        current, chosen = bindings(json.load(sys.stdin.buffer), args.host)
+        current, chosen = (None, {}) if args.rules_only else bindings(json.load(sys.stdin.buffer), args.host)
         root, changes = plan(args, chosen)
         print(f"客户端 {args.host} · {'项目级' if args.project else '用户级'} {root}")
         current_label = f"（当前为 {current}）" if current else ""
@@ -606,7 +615,9 @@ def main():
             print(f"delegation-{role} → {binding}{level}")
         if args.host == "codex" and "tester" not in chosen:
             print("delegation-tester → 默认采用 Builder 绑定，自定义工作流保留已有测试绑定。")
-        if "architect" not in chosen:
+        if args.rules_only:
+            print("仅更新协作规则，保留已有角色、模型绑定和工具权限。")
+        elif "architect" not in chosen:
             print("复杂架构方案由主会话负责，直至配置独立角色。")
         if not changes:
             print("配置一致，无需写入。")
@@ -619,7 +630,10 @@ def main():
             if plan(args, chosen) != (root, changes):
                 raise ValueError("配置发生变化，请重新预览。")
             apply_changes(root, changes)
-        print("已生成配置。请刷新客户端，核对角色注册、规则加载和实际模型路由。")
+        if args.rules_only:
+            print("已更新协作规则。请开启新会话或执行 /reload 后核对规则。")
+        else:
+            print("已生成配置。请刷新客户端，核对角色注册、规则加载和实际模型路由。")
         return 0
     except (OSError, ValueError) as error:
         print(f"配置失败。{error}", file=sys.stderr)
